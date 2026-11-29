@@ -1,14 +1,10 @@
 # VPS CI setup
 
-GitHub Actions schedules these jobs; the dedicated `VPS-CI-postie` runner executes them on `r1cco.com`. GitHub artifact storage and external deployment or package services remain separate.
+GitHub Actions routes Linux CI to the repository-scoped `r1cco-ci` label. The listener runs as `runner` inside the unprivileged `ci-postie-isolated` guest on r1cco.com. Register it with custom labels only. The guest has a private filesystem, workspace, caches and network namespace.
 
-The runner uses the unprivileged `ci-postie` account and private home `/srv/r1cco-ci/postie`. Register it with `--no-default-labels --labels r1cco-ci`; do not add this label to a production deployment runner. The custom-only label keeps generic `self-hosted` deployment jobs on their existing runners. The account has no sudo or production Docker access.
+The guest can use all four VPS CPUs and has a 4 GiB memory limit. A host-managed job hook serializes heavy jobs across repositories and requires 6 GiB of free disk before admitting work. Include the shared lock wait in job timeouts. Where a job uses Docker, its rootless daemon and child containers share the guest resource limits. Inspect and clean up containers through that private daemon.
 
-Each account has its own workspace and tool cache. Docker-dependent repositories use a dedicated rootless daemon and service-level `DOCKER_HOST`; verify `docker info` reports rootless operation. Published container ports default to 127.0.0.1. Rootless Docker must retain systemd's canonical `user-UID.slice` hierarchy. That slice bounds the runner and its Docker processes together to 250% CPU and 4 GiB memory.
-
-A root-owned job hook serializes CI across these runners and Nod, holding the slot until Runner.Worker exits after cleanup. Admission requires 6 GiB free disk. The per-repository memory limits and serialization are not a hard aggregate cap; monitor idle services, caches, and production headroom. Inspect and remove abandoned containers only through the relevant CI account's rootless socket.
-
-For public repositories, require workflow approval for all external contributors and do not approve fork runs on this VPS. Workflow conditions reject fork PR code; trusted comment automation may inspect PR metadata before refusing an external head. Repository administrators must preserve these controls when changing workflows.
+Require workflow approval for external contributors and keep fork code off this runner. Comment-triggered workflows must validate the contributor and PR source before executing code.
 
 ## Repository prerequisites and coverage
 
@@ -16,6 +12,6 @@ For public repositories, require workflow approval for all external contributors
 - Rootless Docker with Buildx, and an isolated builder capable of linux/amd64 and linux/arm64 builds. Provision any emulation administratively; do not give CI the production Docker socket.
 - Existing GHCR publication and GitHub release behavior is preserved, but must be validated before activation without publishing a release as a test.
 
-## Verification and activation
+## Verification
 
-Run applicable non-publishing checks on the migration branch, confirm `VPS-CI-postie` in GitHub job details, and inspect completed results before merging this PR. Native macOS/Windows coverage and unsupported npm trusted publishing remain disabled where documented above. Release and production deployment jobs require deliberate activation; do not execute them merely to test runner registration.
+Check the runner name in GitHub job details. Run the repository’s non-publishing checks, verify the required public endpoints and check the worker boundary from the job and from a child container wherever Docker is used.

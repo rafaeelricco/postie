@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   pull_request:
   pull_request_target:
     branches: [main]
@@ -18,8 +19,8 @@ concurrency:
 
 jobs:
   checks:
-    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'pull_request_target' && github.event.pull_request.merged)
-    runs-on: r1cco-ci
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'pull_request_target' && github.event.pull_request.merged)
+    runs-on: postie-ci-canary
     name: Lint, tests and coverage
     timeout-minutes: 60
     steps:
@@ -32,11 +33,15 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: "1.27.1" # the toolchain the Dockerfile ships with
+      - name: Check the job and child container boundaries
+        run: |
+          /opt/r1cco-ci/check-boundary.py --probe-network
+          docker run --rm --volume /etc/nod-ci:/etc/nod-ci:ro --volume /opt/r1cco-ci/check-boundary.py:/check.py:ro python:3.12-alpine python /check.py --probe-network
       - run: make lint cover
 
   integration:
-    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'pull_request_target' && github.event.pull_request.merged)
-    runs-on: r1cco-ci
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'pull_request_target' && github.event.pull_request.merged)
+    runs-on: postie-ci-canary
     name: Integration stack
     timeout-minutes: 30
     steps:
@@ -53,8 +58,8 @@ jobs:
         run: docker compose -p postie-integration -f docker-compose.yml down --volumes --remove-orphans
 
   image:
-    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'pull_request_target' && github.event.pull_request.merged)
-    runs-on: r1cco-ci
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'pull_request_target' && github.event.pull_request.merged)
+    runs-on: postie-ci-canary
     name: Image builds
     timeout-minutes: 60
     steps:
@@ -66,7 +71,7 @@ jobs:
   publish:
     needs: [checks, integration, image]
     if: github.event.pull_request.merged
-    runs-on: r1cco-ci
+    runs-on: postie-ci-canary
     timeout-minutes: 60
     permissions: { contents: write, packages: write }
     env:

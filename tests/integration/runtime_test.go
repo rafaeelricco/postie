@@ -630,12 +630,25 @@ func assertStoredBlock(t *testing.T, sourceID, want string) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	stream, found, err := store.GetStream(context.Background(), streams.Scope{Namespace: namespace, Environment: environment, Generation: 1}, sourceID)
-	if err != nil || !found {
-		t.Fatalf("stored stream found=%v err=%v", found, err)
-	}
-	if !strings.Contains(stream.Blocked, want) {
-		t.Fatalf("stored block reason %q does not contain %q", stream.Blocked, want)
+	// The status changes in memory before BlockSource commits the reason.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for {
+		stream, found, err := store.GetStream(ctx, streams.Scope{Namespace: namespace, Environment: environment, Generation: 1}, sourceID)
+		if err != nil || !found {
+			t.Fatalf("stored stream found=%v err=%v", found, err)
+		}
+		if stream.Blocked != "" {
+			if !strings.Contains(stream.Blocked, want) {
+				t.Fatalf("stored block reason %q does not contain %q", stream.Blocked, want)
+			}
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("block reason %q was not persisted: %v", want, ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 }
 

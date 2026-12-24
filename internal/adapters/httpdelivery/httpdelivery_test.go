@@ -336,57 +336,166 @@ func TestLeaseTransportPropagatesRequestCancellation(t *testing.T) {
 	}
 }
 
-// Every partition delivers on its own goroutine, so a destination sees that
-// many requests at once. Each connection must survive to the next round.
-func TestConcurrentDeliveriesReuseConnections(t *testing.T) {
-	const partitions, rounds = 8, 5
-	var opened atomic.Int32
-	arrived := make(chan struct{}, partitions)
-	release := make(chan struct{})
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		arrived <- struct{}{}
-		<-release
+// heldReceiver answers only when told to, so a test decides how many requests
+// are in flight at once. It counts the connections opened to it.
+type heldReceiver struct {
+	*httptest.Server
+	opened  atomic.Int32
+	arrived chan struct{}
+	release chan struct{}
+}
+
+func newHeldReceiver(t *testing.T) *heldReceiver {
+	r := &heldReceiver{arrived: make(chan struct{}), release: make(chan struct{})}
+	r.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		_, _ = io.Copy(io.Discard, request.Body)
+		r.arrived <- struct{}{}
+		<-r.release
 		_, _ = w.Write([]byte(`{"result":{"success":{}}}`))
 	}))
-	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+	r.Config.ConnState = func(_ net.Conn, state http.ConnState) {
 		if state == http.StateNew {
-			opened.Add(1)
+			r.opened.Add(1)
 		}
 	}
-	server.Start()
-	defer server.Close()
+	r.Start()
+	t.Cleanup(func() {
+		close(r.release) // first, because Close waits for blocked handlers
+		r.Close()
+	})
+	return r
+}
 
+// deliver sends one record per partition and answers none of them until all
+// are in flight, so each needs its own connection.
+func (r *heldReceiver) deliver(ctx context.Context, t *testing.T, client *Client, partitions int) {
+	t.Helper()
+	results := make(chan error, partitions)
+	for range partitions {
+		go func() {
+			_, err := client.Send(ctx, stream.Record{}, []byte(`{}`))
+			results <- err
+		}()
+	}
+	for range partitions {
+		select {
+		case <-r.arrived:
+		case err := <-results:
+			t.Fatalf("Send returned before its response was released: %v", err)
+		}
+	}
+	for range partitions {
+		r.release <- struct{}{}
+	}
+	for range partitions {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func leasedClient(endpoint string) *Client {
+	gate := transportGate{allowed: true, deadline: time.Now().Add(time.Minute)}
+	return NewClient(&http.Client{Transport: LeaseTransport{Gate: gate}}, Destination{ID: "d", Endpoint: endpoint})
+}
+
+// More partitions than the 100 idle connections http.DefaultTransport keeps in
+// total, so this covers both of its limits.
+func TestConcurrentDeliveriesReuseConnections(t *testing.T) {
+	const partitions, rounds = 120, 20
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	gate := transportGate{allowed: true, deadline: time.Now().Add(time.Minute)}
-	client := NewClient(&http.Client{Transport: LeaseTransport{Gate: gate}}, Destination{ID: "d", Endpoint: server.URL})
+	receiver := newHeldReceiver(t)
+	client := leasedClient(receiver.URL)
 	for range rounds {
-		results := make(chan error, partitions)
-		for range partitions {
-			go func() {
-				_, err := client.Send(ctx, stream.Record{}, nil)
-				results <- err
-			}()
-		}
-		// Hold every response until all requests are in flight together.
-		for range partitions {
-			select {
-			case <-arrived:
-			case err := <-results:
-				t.Fatalf("Send returned before its response was released: %v", err)
-			}
-		}
-		for range partitions {
-			release <- struct{}{}
-		}
-		for range partitions {
-			if err := <-results; err != nil {
-				t.Fatal(err)
-			}
-		}
+		receiver.deliver(ctx, t, client, partitions)
 	}
-	if got := opened.Load(); got != partitions {
-		t.Fatalf("opened %d connections for %d concurrent deliveries over %d rounds, want %d", got, partitions, rounds, partitions)
+	// About 114 of the later deliveries follow a rotated connection.
+	const limit = partitions + 230
+	if got := receiver.opened.Load(); got > limit {
+		t.Fatalf("opened %d connections for %d deliveries, want at most %d", got, partitions*rounds, limit)
+	}
+}
+
+// cappedListener accepts a connection only while fewer than cap(slots) are
+// open, like a server that dedicates a worker to each connection.
+type cappedListener struct {
+	net.Listener
+	slots chan struct{}
+}
+
+func (l cappedListener) Accept() (net.Conn, error) {
+	l.slots <- struct{}{}
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		<-l.slots
+		return nil, err
+	}
+	return &cappedConn{Conn: conn, free: sync.OnceFunc(func() { <-l.slots })}, nil
+}
+
+type cappedConn struct {
+	net.Conn
+	free func()
+}
+
+func (c *cappedConn) Close() error { defer c.free(); return c.Conn.Close() }
+
+func TestReceiverWithFewConnectionsServesEveryPartition(t *testing.T) {
+	const partitions, connections = 8, 4
+	for name, keepsDelivering := range map[string]bool{"busy partitions": true, "partitions that go quiet": false} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				_, _ = w.Write([]byte(`{"result":{"success":{}}}`))
+			}))
+			server.Listener = cappedListener{Listener: server.Listener, slots: make(chan struct{}, connections)}
+			server.Start()
+			defer server.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			client := leasedClient(server.URL)
+			var unserved atomic.Int32
+			unserved.Store(partitions)
+			var wg sync.WaitGroup
+			for range partitions {
+				wg.Go(func() {
+					if _, err := client.Send(ctx, stream.Record{}, []byte(`{}`)); err != nil {
+						return
+					}
+					unserved.Add(-1)
+					for keepsDelivering && unserved.Load() > 0 && ctx.Err() == nil {
+						_, _ = client.Send(ctx, stream.Record{}, []byte(`{}`))
+					}
+				})
+			}
+			wg.Wait()
+			if got := unserved.Load(); got != 0 {
+				t.Fatalf("%d of %d partitions delivered nothing", got, partitions)
+			}
+		})
+	}
+}
+
+func TestDroppedResponseIsReplayedAtMostTwice(t *testing.T) {
+	const partitions = 12
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	receiver := newHeldReceiver(t)
+	client := leasedClient(receiver.URL)
+	receiver.deliver(ctx, t, client, partitions)
+
+	var handled atomic.Int32
+	receiver.Config.Handler = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		handled.Add(1)
+		panic(http.ErrAbortHandler)
+	})
+	if _, err := client.Send(ctx, stream.Record{}, []byte(`{}`)); err == nil {
+		t.Fatal("Send reported success without a response")
+	}
+	if got := handled.Load(); got < 1 || got > 3 {
+		t.Fatalf("one Send reached the receiver %d times, want 1 to 3", got)
 	}
 }
 

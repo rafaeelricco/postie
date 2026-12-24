@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -332,6 +333,60 @@ func TestLeaseTransportPropagatesRequestCancellation(t *testing.T) {
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("RoundTrip error=%v", err)
+	}
+}
+
+// Every partition delivers on its own goroutine, so a destination sees that
+// many requests at once. Each connection must survive to the next round.
+func TestConcurrentDeliveriesReuseConnections(t *testing.T) {
+	const partitions, rounds = 8, 5
+	var opened atomic.Int32
+	arrived := make(chan struct{}, partitions)
+	release := make(chan struct{})
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		arrived <- struct{}{}
+		<-release
+		_, _ = w.Write([]byte(`{"result":{"success":{}}}`))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	gate := transportGate{allowed: true, deadline: time.Now().Add(time.Minute)}
+	client := NewClient(&http.Client{Transport: LeaseTransport{Gate: gate}}, Destination{ID: "d", Endpoint: server.URL})
+	for range rounds {
+		results := make(chan error, partitions)
+		for range partitions {
+			go func() {
+				_, err := client.Send(ctx, stream.Record{}, nil)
+				results <- err
+			}()
+		}
+		// Hold every response until all requests are in flight together.
+		for range partitions {
+			select {
+			case <-arrived:
+			case err := <-results:
+				t.Fatalf("Send returned before its response was released: %v", err)
+			}
+		}
+		for range partitions {
+			release <- struct{}{}
+		}
+		for range partitions {
+			if err := <-results; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if got := opened.Load(); got != partitions {
+		t.Fatalf("opened %d connections for %d concurrent deliveries over %d rounds, want %d", got, partitions, rounds, partitions)
 	}
 }
 

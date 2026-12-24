@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"time"
 
@@ -95,9 +96,27 @@ type Gate interface {
 	LeaseDeadline() time.Time
 }
 
+// sharedTransport keeps a connection open for every partition delivering at
+// once. http.DefaultTransport keeps only two idle connections per host, so
+// with more partitions than that it reconnects constantly and can exhaust
+// local ports. The number of partitions already bounds how many connections
+// exist, and unused ones still close after the default idle timeout.
+//
+// It is shared because consumers are rebuilt on every pause and resume, and a
+// transport per consumer would strand the previous one's idle connections.
+var sharedTransport = newTransport()
+
+func newTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 0 // no limit
+	transport.MaxIdleConnsPerHost = math.MaxInt
+	return transport
+}
+
 // LeaseTransport fences each HTTP attempt against the current source lease.
 // It bounds an in-flight response by the lease observed when the attempt
-// starts and cancels that context when the body is closed.
+// starts and cancels that context when the body is closed. A nil Base uses
+// the transport shared by all deliveries.
 type LeaseTransport struct {
 	Gate   Gate
 	Source string
@@ -114,7 +133,7 @@ func (t LeaseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	base := t.Base
 	if base == nil {
-		base = http.DefaultTransport
+		base = sharedTransport
 	}
 	ctx := req.Context()
 	var cancel context.CancelFunc

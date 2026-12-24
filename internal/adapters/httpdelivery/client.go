@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
+	"math/rand/v2"
 	"net/http"
 	"time"
 
@@ -49,6 +51,8 @@ func (c *Client) Send(ctx context.Context, record stream.Record, body []byte) (d
 		return 0, err
 	}
 	setHeaders(req, c.Destination, record)
+	limitReplays(req)
+	req.Close = rand.IntN(rotateOneIn) == 0
 	httpClient := c.HTTP
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 60 * time.Second}
@@ -95,9 +99,52 @@ type Gate interface {
 	LeaseDeadline() time.Time
 }
 
+// sharedTransport lets every partition reuse its connection.
+// http.DefaultTransport keeps only two idle connections per host, so with more
+// partitions than that it reconnects constantly and can exhaust local ports.
+//
+// It is shared because consumers are rebuilt on every pause and resume, and a
+// transport per consumer would strand the previous one's idle connections.
+var sharedTransport = newTransport()
+
+// A receiver may serve only a few connections at once. Partitions that kept
+// theirs would lock the others out until their requests time out, so a quiet
+// partition gives its connection up after idleTimeout, and a busy one after
+// one delivery in rotateOneIn on average.
+const (
+	idleTimeout = 250 * time.Millisecond
+	rotateOneIn = 20
+)
+
+func newTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 0 // no limit
+	transport.MaxIdleConnsPerHost = math.MaxInt
+	transport.IdleConnTimeout = idleTimeout
+	return transport
+}
+
+// maxReplays bounds how often net/http may resend one attempt by itself.
+const maxReplays = 2
+
+// limitReplays stops one attempt from repeating a record on every idle
+// connection. The Idempotency-Key header makes net/http resend whenever a
+// reused connection drops without a response, which skips the retry backoff.
+func limitReplays(req *http.Request) {
+	body, replays := req.GetBody, 0
+	req.GetBody = func() (io.ReadCloser, error) {
+		if replays == maxReplays {
+			return nil, fmt.Errorf("destination dropped the connection %d times without a response", replays+1)
+		}
+		replays++
+		return body()
+	}
+}
+
 // LeaseTransport fences each HTTP attempt against the current source lease.
 // It bounds an in-flight response by the lease observed when the attempt
-// starts and cancels that context when the body is closed.
+// starts and cancels that context when the body is closed. A nil Base uses
+// the transport shared by all deliveries.
 type LeaseTransport struct {
 	Gate   Gate
 	Source string
@@ -114,7 +161,7 @@ func (t LeaseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	base := t.Base
 	if base == nil {
-		base = http.DefaultTransport
+		base = sharedTransport
 	}
 	ctx := req.Context()
 	var cancel context.CancelFunc
